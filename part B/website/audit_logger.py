@@ -26,6 +26,8 @@ def init_audit_table():
                 details TEXT
             )
         """)
+        from security_monitor import initialize_alerts
+        initialize_alerts(conn)
 
 
 def log_event(user_id, action, success, details=""):
@@ -35,7 +37,7 @@ def log_event(user_id, action, success, details=""):
     timestamp = datetime.now(timezone.utc).isoformat()
 
     with closing(sqlite3.connect(database_path())) as conn, conn:
-        conn.execute("""
+        cursor = conn.execute("""
             INSERT INTO audit_logs
             (timestamp, user_id, action, success, details)
             VALUES (?, ?, ?, ?, ?)
@@ -46,4 +48,6 @@ def log_event(user_id, action, success, details=""):
             int(success),
             details
         ))
+        from security_monitor import detect_after_event
+        detect_after_event(conn, cursor.lastrowid, timestamp, user_id, action, success)
 
