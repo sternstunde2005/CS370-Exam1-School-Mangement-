@@ -1,0 +1,29 @@
+CS 370 / Project 2 / Part C - measured demonstration
+Flask test client, real SQLite and AES-GCM, synthetic accounts, disposable external key
+
+Raw SQLite storage, read without the key
+student_id | storage | bytes | nonce + ciphertext + tag (hex)
+3 | blob | 36 | 1BD225973A2D1DE04107990D5C0C2F6623E45BA7CA7F2FDA6E5113D8EB952B27AA714168
+4 | blob | 36 | 0108DE90C1F4D9C18FECE0D6ECDF83DD0F4E61B1160194B6A30950481E4073AA56615B8B
+Raw DB search for the two displayed USD amounts: 0 matches
+
+anonymous  GET /api/tuition/3 -> 401 {"error": "Unauthorized", "message": "Sign in with an existing account."}
+student3   GET /api/tuition/3 -> 200 {"balance_usd": "1278.45"}
+           GET /tuition/3 -> 200; rendered statement: USD 1278.45
+student4   GET /api/tuition/3 -> 403 {"error": "Forbidden", "message": "This statement is restricted to its owner and administrators."}
+faculty2   GET /api/tuition/3 -> 403 {"error": "Forbidden", "message": "Your role cannot access this resource."}
+           GET /api/student_records/3 -> 200; modules = ['Mathematics']
+admin1     GET /api/tuition/3 -> 200 {"balance_usd": "1278.45"}
+
+Admin invalid amount -> 400; submitted marker absent from error response
+Admin update -> 303; Location: /tuition/3
+
+Actual security audit rows (actor | action | success | details)
+- | UNAUTHORIZED_ACCESS | 0 | GET /api/tuition/<int:student_id>
+3 | LOGIN | 1 | student login successful
+4 | LOGIN | 1 | student login successful
+4 | UNAUTHORIZED_ACCESS | 0 | GET /api/tuition/<int:student_id>
+2 | LOGIN | 1 | faculty login successful
+2 | UNAUTHORIZED_ACCESS | 0 | GET /api/tuition/<int:student_id>
+1 | LOGIN | 1 | admin login successful
+1 | TUITION_UPDATED | 1 | 

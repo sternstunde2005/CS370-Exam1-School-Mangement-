@@ -1,0 +1,15 @@
+Windows | Python 3.15.2 | Flask 2.3.3 | SQLite 3.53.4 | cryptography 50.0.2
+
+test_academic_scope_and_separation (test_part2c.SensitiveDataTests.test_academic_scope_and_separation) ... ok
+test_admin_update_fresh_nonce_and_round_trip (test_part2c.SensitiveDataTests.test_admin_update_fresh_nonce_and_round_trip) ... ok
+test_authenticated_record_integrity_and_owner_binding (test_part2c.SensitiveDataTests.test_authenticated_record_integrity_and_owner_binding) ... ok
+test_development_access_log_redacts_request_target (test_part2c.SensitiveDataTests.test_development_access_log_redacts_request_target) ... ok
+test_existing_database_and_unposted_statement (test_part2c.SensitiveDataTests.test_existing_database_and_unposted_statement) ... ok
+test_form_urls_redirects_errors_and_audit_logs (test_part2c.SensitiveDataTests.test_form_urls_redirects_errors_and_audit_logs) ... ok
+test_missing_and_wrong_key_fail_closed (test_part2c.SensitiveDataTests.test_missing_and_wrong_key_fail_closed) ... ok
+test_owner_and_staff_access_matrix (test_part2c.SensitiveDataTests.test_owner_and_staff_access_matrix) ... ok
+test_secrets_and_records_preserved_on_repeated_setup (test_part2c.SensitiveDataTests.test_secrets_and_records_preserved_on_repeated_setup) ... ok
+test_storage_and_authorized_read (test_part2c.SensitiveDataTests.test_storage_and_authorized_read) ... ok
+test_validation_csrf_and_errors_hide_values (test_part2c.SensitiveDataTests.test_validation_csrf_and_errors_hide_values) ... ok
+Ran 11 tests in 2.217s
+OK

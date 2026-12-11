@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Tuition statement - School Management System{% endblock %}
+{% block content %}
+<section class="card">
+    <h1>Tuition statement</h1>
+    {% if g.user.role == 'admin' %}<p>Student record #{{ student_id }}</p>{% endif %}
+    {% if balance is not none %}
+        <p>Outstanding balance</p>
+        <p><strong>USD {{ balance }}</strong></p>
+    {% else %}
+        <p>No statement on file.</p>
+    {% endif %}
+    {% if g.user.role == 'admin' %}
+        <form method="post" action="{{ url_for('tuition.update_statement', student_id=student_id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="balance_usd">New outstanding balance (USD)</label>
+            <input type="number" name="balance_usd" id="balance_usd" min="0"
+                   max="99999999.99" step="0.01" inputmode="decimal" required>
+            <button class="btn" type="submit">Save balance</button>
+        </form>
+    {% endif %}
+</section>
+{% endblock %}
