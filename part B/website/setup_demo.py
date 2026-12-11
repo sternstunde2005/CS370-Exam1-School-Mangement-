@@ -32,6 +32,9 @@ def main():
     print('Password for demo accounts: DemoPass123!')
     print('admin1@example.test / faculty2@example.test / student3@example.test')
     print('student4@example.test / faculty5@example.test')
+    print('Faculty accounts require MFA (Part 2-A). Enroll each one with an authenticator app:')
+    print('  python website/manage_access.py mfa-enroll --user-id 2')
+    print('  python website/manage_access.py mfa-enroll --user-id 5')
 
 
 if __name__ == '__main__':

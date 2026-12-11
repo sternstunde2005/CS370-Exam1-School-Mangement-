@@ -6,7 +6,19 @@ import sqlite3
 import tempfile
 import unittest
 
+import pyotp
+
+import security_mfa
 from app import app, hash_password, init_db
+
+# Test-only TOTP secrets (synthetic); faculty must complete MFA (Part 2-A).
+FACULTY_SECRETS = {2: 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP', 5: 'KRSXG5CTMVRXEZLUKRSXG5CTMVRXEZLU'}
+
+
+def totp_code(uid, offset=0, at=None):
+    """Current code for a fixture faculty account, using the server's MFA clock."""
+    when = security_mfa.current_time() if at is None else at
+    return pyotp.TOTP(FACULTY_SECRETS[uid]).generate_otp(int(when // 30) + offset)
 
 
 class PermissionTests(unittest.TestCase):
@@ -31,6 +43,8 @@ class PermissionTests(unittest.TestCase):
                              [(3, 'Math'), (3, 'Private History'), (4, 'Physics')])
             conn.execute('''INSERT INTO absences (student_id, module_name, count, academic_year,
                 semester) VALUES (3, 'Math', 2, '2024-2025', '1')''')
+            conn.executemany('''INSERT INTO mfa_credentials (user_id, secret, last_used_step, enrolled_at)
+                VALUES (?, ?, 0, 'test fixture')''', sorted(FACULTY_SECRETS.items()))
         self.client = app.test_client()
 
     def restore_config(self):
@@ -50,8 +64,19 @@ class PermissionTests(unittest.TestCase):
         self.client.get('/login')
         response = self.post('/login', email=f'user{uid}@example.test', password='password')
         self.assertEqual(response.status_code, 302)
+        if response.location == '/login/mfa':
+            response = self.complete_mfa(uid)
         # Login rotates the session. The destination form issues a fresh CSRF token.
         self.assertEqual(self.client.get(response.location).status_code, 200)
+        return response
+
+    def complete_mfa(self, uid):
+        # Fixture logins may repeat within one TOTP step; replay protection is tested in test_mfa.py.
+        with self.db() as conn:
+            conn.execute('UPDATE mfa_credentials SET last_used_step = 0 WHERE user_id = ?', (uid,))
+        self.assertEqual(self.client.get('/login/mfa').status_code, 200)
+        response = self.post('/login/mfa', code=totp_code(uid))
+        self.assertEqual(response.status_code, 302)
         return response
 
     def post(self, path, **data):

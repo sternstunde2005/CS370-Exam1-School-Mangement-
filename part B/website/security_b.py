@@ -1,4 +1,8 @@
-"""Part B: Argon2id, persistent login throttling, revocable sessions."""
+"""Part B: Argon2id, persistent login throttling, revocable sessions.
+
+Part 2-A: roles in MFA_REQUIRED_ROLES get no session from the password alone;
+security_mfa finishes their login and marks the session mfa_verified.
+"""
 from contextlib import contextmanager
 from datetime import timedelta
 import hashlib
@@ -43,11 +47,28 @@ def init_auth_tables(conn):
         key TEXT PRIMARY KEY, failures INTEGER NOT NULL, until REAL NOT NULL)''')
     conn.execute('''CREATE TABLE IF NOT EXISTS auth_sessions (
         token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
-        password_hash TEXT NOT NULL, expires REAL NOT NULL)''')
+        password_hash TEXT NOT NULL, expires REAL NOT NULL,
+        mfa_verified INTEGER NOT NULL DEFAULT 0)''')
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(auth_sessions)')}
+    if 'mfa_verified' not in columns:
+        # Sessions created before MFA existed stay unverified, so faculty must sign in again.
+        conn.execute('ALTER TABLE auth_sessions ADD COLUMN mfa_verified INTEGER NOT NULL DEFAULT 0')
 
 
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def start_session(conn, user, mfa_verified=False):
+    """Issue a new server-side session. user = (id, name, password_hash, role)."""
+    token = secrets.token_urlsafe(32)
+    conn.execute('''INSERT INTO auth_sessions (token_hash, user_id, password_hash, expires, mfa_verified)
+        VALUES (?, ?, ?, ?, ?)''', (digest(token), user[0], user[2],
+                                    time.time() + current_app.config['AUTH_SESSION_SECONDS'],
+                                    int(bool(mfa_verified))))
+    session.clear()
+    session.permanent = True
+    session.update(user_id=user[0], role=user[3], name=user[1], auth_token=token)
 
 
 def revoke_session():
@@ -63,6 +84,8 @@ def authenticate(username, password):
 
     Five failures per account or 30 per source address within 15 minutes.
     Address comes from the socket, never a client-supplied forwarded header.
+    Returns (user, locked); user = (id, name, current password hash, role).
+    Roles that require MFA receive no session here (see security_mfa).
     """
     now = time.time()
     window = current_app.config['AUTH_LOCK_SECONDS']
@@ -95,13 +118,11 @@ def authenticate(username, password):
             old = session.get('auth_token')
             if isinstance(old, str):
                 conn.execute('DELETE FROM auth_sessions WHERE token_hash = ?', (digest(old),))
-            token = secrets.token_urlsafe(32)
-            conn.execute('INSERT INTO auth_sessions VALUES (?, ?, ?, ?)',
-                         (digest(token), user[0], stored, now + current_app.config['AUTH_SESSION_SECONDS']))
             session.clear()
-            session.permanent = True
-            session.update(user_id=user[0], role=user[3], name=user[1], auth_token=token)
-            return user, False
+            verified = (user[0], user[1], stored, user[3])
+            if user[3] not in current_app.config['MFA_REQUIRED_ROLES']:
+                start_session(conn, verified)
+            return verified, False
         locked = False
         for key, limit in keys:
             conn.execute('''INSERT INTO login_limits VALUES (?, 1, ?)
@@ -130,10 +151,13 @@ def install_auth(app):
             session.clear()
             return
         with database() as conn:
-            row = conn.execute('''SELECT s.user_id FROM auth_sessions s JOIN users u
-                ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires > ?
+            row = conn.execute('''SELECT s.user_id, u.role, s.mfa_verified FROM auth_sessions s
+                JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires > ?
                 AND s.password_hash = u.password''', (digest(token), time.time())).fetchone()
         if row is None or row[0] != session.get('user_id'):
+            session.clear()
+        elif row[1] in app.config['MFA_REQUIRED_ROLES'] and not row[2]:
+            # Part 2-A: a faculty session that never passed MFA is not a session.
             session.clear()
 
     @app.after_request

@@ -29,7 +29,7 @@ class EvidenceResult(unittest.TextTestResult):
 if __name__ == '__main__':
     warnings.filterwarnings('ignore', category=DeprecationWarning)
     suite = unittest.TestSuite()
-    for pattern in ('test_authentication.py', 'test_permissions.py', 'test_audit_logger.py'):
+    for pattern in ('test_authentication.py', 'test_permissions.py', 'test_audit_logger.py', 'test_mfa.py'):
         suite.addTests(unittest.defaultTestLoader.discover(str(root / 'website'), pattern=pattern))
     stream = io.StringIO()
     result = unittest.TextTestRunner(stream=stream, verbosity=2, resultclass=EvidenceResult).run(suite)

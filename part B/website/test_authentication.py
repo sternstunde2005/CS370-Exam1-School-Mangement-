@@ -6,6 +6,8 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+import pyotp
+import security_mfa
 from app import app, init_db
 from security_b import hash_password, verify_password
 
@@ -45,10 +47,19 @@ class AuthenticationTests(unittest.TestCase):
         return self.post('/login', {'email':username, 'password':password}, client)
 
     def test_student_and_faculty_login(self):
+        secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
+        self.sql("INSERT INTO mfa_credentials VALUES (2, ?, 0, 'test fixture')", (secret,))
         for role in ['student', 'faculty']:
             c = app.test_client()
             r = self.login(username=role+'@example.test', client=c)
             self.assertEqual(r.status_code, 302)
+            if role == 'faculty':
+                # Part 2-A: the password alone only reaches the TOTP step.
+                self.assertEqual(r.location, '/login/mfa')
+                self.assertEqual(c.get('/faculty_dashboard').status_code, 401)
+                code = pyotp.TOTP(secret).generate_otp(int(security_mfa.current_time() // 30))
+                r = self.post('/login/mfa', {'code': code}, c)
+                self.assertEqual(r.status_code, 302)
             self.assertTrue(r.location.endswith('/'+role+'_dashboard'))
             self.assertEqual(c.get(r.location).status_code, 200)
 

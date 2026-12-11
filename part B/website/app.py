@@ -3,6 +3,8 @@ import sqlite3
 import secrets
 from security_b import hash_password, authenticate, install_auth, init_auth_tables, revoke_session
 from security_d import install_csrf, validate_academic_record
+from security_mfa import (install_mfa, init_mfa_tables, requires_mfa, begin_challenge,
+                          complete_challenge, pending_user, discard_challenge)
 from flask import abort, g
 from pathlib import Path
 from security_c import (install_rbac, roles_required, connect_db,
@@ -24,6 +26,7 @@ app.config['DATABASE'] = str(Path(__file__).resolve().parent / 'school.db')
 install_auth(app)
 install_rbac(app, log_event)
 install_csrf(app)
+install_mfa(app)  # Part 2-A: faculty TOTP configuration
 
 # Database initialization
 def init_db():
@@ -129,6 +132,7 @@ def init_db():
         )
     """)
     init_auth_tables(conn)
+    init_mfa_tables(conn)
     print("Database initialization completed successfully")
     conn.commit()
     conn.close()
@@ -230,6 +234,9 @@ def get_student_evolution(student_id):
     return result
 
 # Routes
+DASHBOARDS = {'student': 'student_dashboard', 'faculty': 'faculty_dashboard', 'admin': 'admin_dashboard'}
+
+
 @app.route('/')
 def index():
     return redirect(url_for('login'))
@@ -244,6 +251,8 @@ def login():
             flash('Invalid username or password')
             return render_template('login.html'), 401
         user, locked = authenticate(email, password)
+        if user and requires_mfa(user[3]):
+            return start_second_factor(user)
         if user:
             log_event(
                 user_id=user[0],
@@ -251,7 +260,7 @@ def login():
                 success=True,
                 details=f'{user[3]} login successful'
             )
-            return redirect(url_for({'student': 'student_dashboard', 'faculty': 'faculty_dashboard', 'admin': 'admin_dashboard'}[user[3]]))
+            return redirect(url_for(DASHBOARDS[user[3]]))
         else:
             log_event(
                 user_id=email,
@@ -263,6 +272,48 @@ def login():
             return render_template('login.html'), 429 if locked else 401
     
     return render_template('login.html')
+
+def start_second_factor(user):
+    """Part 2-A: the password was correct; require a TOTP code before any session exists."""
+    status = begin_challenge(user)
+    if status == 'started':
+        log_event(user[0], 'MFA_CHALLENGE', True, 'First factor verified; TOTP code required')
+        return redirect(url_for('mfa_verify'))
+    if status == 'locked':
+        log_event(user[0], 'MFA_LOCKED', False, 'Sign-in blocked: too many invalid authentication codes')
+        flash('Too many invalid authentication codes. Try again in 15 minutes.', 'error')
+        return render_template('login.html'), 429
+    log_event(user[0], 'MFA_NOT_ENROLLED', False, 'Faculty sign-in blocked: MFA not enrolled')
+    flash('Multi-factor authentication is required for faculty accounts, but this account '
+          'is not enrolled yet. Contact the administrator to enroll an authenticator app.', 'error')
+    return render_template('login.html'), 403
+
+
+@app.route('/login/mfa', methods=['GET', 'POST'])
+def mfa_verify():
+    if request.method == 'POST':
+        status, user = complete_challenge(request.form.get('code', ''))
+        if status == 'verified':
+            log_event(user[0], 'LOGIN', True, f'{user[3]} login successful (first factor + TOTP)')
+            return redirect(url_for(DASHBOARDS[user[3]]))
+        if status == 'invalid':
+            log_event(user[0], 'MFA_VERIFY', False, 'Invalid or expired authentication code')
+            flash('Invalid or expired authentication code.', 'error')
+            return render_template('mfa_verify.html'), 401
+        if status == 'locked':
+            log_event(user[0], 'MFA_LOCKED', False, 'Too many invalid authentication codes')
+            flash('Too many invalid authentication codes. Try again in 15 minutes.', 'error')
+            return render_template('login.html'), 429
+        # 'missing': expired, cancelled, already used or forged challenge.
+        log_event(user[0] if user else None, 'MFA_VERIFY', False,
+                  'No valid MFA challenge (expired, cancelled, used or forged)')
+        flash('Your sign-in attempt expired. Sign in with your password again.', 'error')
+        return redirect(url_for('login'))
+    if pending_user() is None:
+        flash('Sign in with your password first.', 'error')
+        return redirect(url_for('login'))
+    return render_template('mfa_verify.html')
+
 
 @app.route('/register', methods=['GET', 'POST'])
 def register():
@@ -990,6 +1041,7 @@ def api_performance_evolution():
 @app.route('/logout', methods=['POST'])
 def logout():
     user_id = session.get('user_id')
+    discard_challenge()
     revoke_session()
     log_event(user_id=user_id, action='LOGOUT', success=True, details='Server session revoked')
     return redirect(url_for('login'))
