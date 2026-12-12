@@ -1,0 +1,915 @@
+diff --git a/part B/website/.gitignore b/part B/website/.gitignore
+new file mode 100644
+--- /dev/null
++++ b/part B/website/.gitignore
+@@ -0,0 +1,7 @@
++__pycache__/
++*.pyc
++*.db
++*.db-*
++*.sqlite*
++*.key
++.env
+diff --git a/part B/website/app.py b/part B/website/app.py
+--- a/part B/website/app.py
++++ b/part B/website/app.py
+@@ -17,13 +17,17 @@
+ from collections import defaultdict
+ import os
+ from audit_logger import log_event
++from privacy import PrivateRequestHandler, install_private_errors
++from tuition import bp as tuition_bp, init_tuition_table
+ 
+ app = Flask(__name__)
+ app.secret_key = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
+-app.config['DATABASE'] = str(Path(__file__).resolve().parent / 'school.db')
++app.config['DATABASE'] = os.environ.get('SIS_DATABASE') or str(Path(__file__).resolve().parent / 'school.db')
+ install_auth(app)
+ install_rbac(app, log_event)
+ install_csrf(app)
++app.register_blueprint(tuition_bp)
++install_private_errors(app)
+ 
+ # Database initialization
+ def init_db():
+@@ -129,6 +133,7 @@
+         )
+     """)
+     init_auth_tables(conn)
++    init_tuition_table(conn)
+     print("Database initialization completed successfully")
+     conn.commit()
+     conn.close()
+@@ -253,8 +258,10 @@
+             )
+             return redirect(url_for({'student': 'student_dashboard', 'faculty': 'faculty_dashboard', 'admin': 'admin_dashboard'}[user[3]]))
+         else:
++            with connect_db() as conn:
++                account = conn.execute('SELECT id FROM users WHERE email = ?', (email,)).fetchone()
+             log_event(
+-                user_id=email,
++                user_id=account[0] if account else None,
+                 action='LOGIN',
+                 success=False,
+                 details='Invalid login credentials'
+@@ -310,17 +317,17 @@
+ @app.route('/admin_dashboard', methods=['GET', 'POST'])
+ @admin_required
+ def admin_dashboard():
+-    if request.method == 'POST':
++    if request.method == 'POST' and request.form.get('operation') != 'filter':
+         save_academic_record()
+         flash('Student data updated successfully!')
+         return redirect(url_for('admin_dashboard'))
+ 
+     # Get filter parameters
+-    academic_year = request.args.get('academic_year', '2024-2025')
+-    module_filter = request.args.get('module', '')
+-    teacher_filter = request.args.get('teacher', '')
+-    risk_filter = request.args.get('risk', '')
+-    semester_filter = request.args.get('semester', '')
++    academic_year = request.form.get('academic_year', '2024-2025')
++    module_filter = request.form.get('module', '')
++    teacher_filter = request.form.get('teacher', '')
++    risk_filter = request.form.get('risk', '')
++    semester_filter = request.form.get('semester', '')
+     
+     # Get all students with their grades and absences
+     conn = sqlite3.connect(app.config['DATABASE'])
+@@ -416,15 +423,8 @@
+         # Apply risk filter
+         if risk_filter:
+             students = {k: v for k, v in students.items() if v['risk_level'] == risk_filter}
+-    except Exception as e:
+-        flash(f'Error: {str(e)}')
+-        students = {}
+-        academic_years = []
+-        modules = []
+-        teachers = []
+-        semesters = []
+-    
+-    conn.close()
++    finally:
++        conn.close()
+     
+     return render_template('admin_dashboard.html', 
+                          students=students.values(),
+@@ -486,7 +486,7 @@
+     return render_template('student_dashboard.html', 
+                          grades=processed_grades, 
+                          total_absences=total_absences,
+-                         name=session['name'],
++                         name=g.user['name'],
+                          risk_level=risk_level,
+                          ranking=ranking,
+                          total_students=total_students,
+@@ -655,9 +655,9 @@
+                 download_name=f'student_data_{datetime.now().strftime("%Y%m%d")}.xlsx'
+             )
+             
+-        except Exception as e:
++        except Exception:
+             conn.close()
+-            return f"Error generating export file: {str(e)}", 500
++            return "The export could not be generated.", 500
+     
+     elif format_type == 'pdf':
+         try:
+@@ -856,8 +856,9 @@
+                 download_name=f'student_report_{datetime.now().strftime("%Y%m%d")}.pdf'
+             )
+             
+-        except Exception as e:
+-            return f"Error generating report: {str(e)}", 500
++        except Exception:
++            conn.close()
++            return "The report could not be generated.", 500
+     
+     else:  # CSV
+         cursor = conn.cursor()
+@@ -944,17 +945,7 @@
+     with connect_db() as conn:
+         if not conn.execute("SELECT 1 FROM users WHERE id = ? AND role = 'student'", (student_id,)).fetchone():
+             abort(404)
+-    risk_level = get_student_risk_level(student_id)
+-    ranking, total_students, avg_grade = get_student_ranking(student_id)
+-    evolution_data = get_student_evolution(student_id)
+-    
+-    return jsonify({
+-        'risk_level': risk_level,
+-        'ranking': ranking,
+-        'total_students': total_students,
+-        'avg_grade': avg_grade,
+-        'evolution_data': evolution_data
+-    })
++    return jsonify(risk_level=get_student_risk_level(student_id))
+ 
+ @app.route('/api/performance_evolution')
+ @admin_required
+@@ -1024,8 +1015,7 @@
+         else:
+             conn.execute('''INSERT INTO absences (count, student_id, module_name, academic_year,
+                 semester) VALUES (?, ?, ?, ?, ?)''', (absences, *key))
+-    log_event(g.user['id'], 'STUDENT_RECORD_UPDATED', True,
+-              f'Student {student_id}; {module}; {year}; S{semester}')
++    log_event(g.user['id'], 'STUDENT_RECORD_UPDATED', True)
+ 
+ 
+ @app.route('/faculty_dashboard', methods=['GET', 'POST'])
+@@ -1047,10 +1037,9 @@
+ @app.route('/api/student_records/<int:student_id>')
+ @roles_required('student', 'faculty', 'admin')
+ def api_student_records(student_id):
+-    return jsonify(student_id=student_id, records=read_records(student_id))
++    return jsonify(records=read_records(student_id))
+ 
+ 
+ if __name__ == '__main__':
+     init_db()
+-    app.run(host='127.0.0.1', debug=False)
+-
++    app.run(host='127.0.0.1', debug=False, request_handler=PrivateRequestHandler)
+diff --git a/part B/website/finance_key.py b/part B/website/finance_key.py
+new file mode 100644
+--- /dev/null
++++ b/part B/website/finance_key.py
+@@ -0,0 +1,38 @@
++"""Provision the local tuition encryption key separately from the application."""
++import os
++from pathlib import Path
++
++from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++
++
++def key_path():
++    configured = os.environ.get("SIS_FINANCE_KEY_FILE")
++    if configured:
++        path = Path(configured).expanduser()
++        if not path.is_absolute():
++            raise ValueError("SIS_FINANCE_KEY_FILE must be an absolute path.")
++    else:
++        config_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".config")
++        path = config_dir / "CS370-SIS" / "finance-v1.key"
++    path = path.resolve()
++    if path.is_relative_to(Path(__file__).resolve().parents[1]):
++        raise ValueError("Choose a key location outside the project directory.")
++    return path
++
++
++def create_key():
++    path = key_path()
++    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
++    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
++    with os.fdopen(fd, "wb") as stream:
++        stream.write(AESGCM.generate_key(bit_length=256))
++
++
++if __name__ == "__main__":
++    try:
++        create_key()
++    except FileExistsError:
++        raise SystemExit("An existing key was preserved. Reuse it for its database.")
++    except (OSError, ValueError) as exc:
++        raise SystemExit("Could not create the key. Check the external key path and permissions.") from None
++    print("Created the external 256-bit tuition key.")
+diff --git a/part B/website/inspect_finance.py b/part B/website/inspect_finance.py
+new file mode 100644
+--- /dev/null
++++ b/part B/website/inspect_finance.py
+@@ -0,0 +1,32 @@
++"""Display the stored tuition envelopes without loading the encryption key."""
++import argparse
++import os
++from pathlib import Path
++import sqlite3
++from contextlib import closing
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--audit", action="store_true", help="Show the latest 12 events in the local demo audit table.")
++    args = parser.parse_args()
++    path = Path(os.environ.get("SIS_DATABASE") or Path(__file__).with_name("school.db")).resolve()
++    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
++        if args.audit:
++            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_logs'").fetchone():
++                print("No audit events yet.")
++                return
++            print("timestamp | actor | event | success | details")
++            for row in conn.execute("""SELECT timestamp, user_id, action, success, details FROM audit_logs
++                                      ORDER BY id DESC LIMIT 12"""):
++                print(" | ".join(str(value) if value is not None else "-" for value in row))
++            return
++        rows = conn.execute("""SELECT student_id, typeof(balance_sealed), length(balance_sealed),
++                              hex(balance_sealed) FROM student_finance ORDER BY student_id""")
++        print("student_id | storage | bytes | nonce + ciphertext + tag (hex)")
++        for row in rows:
++            print(" | ".join(map(str, row)))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/part B/website/privacy.py b/part B/website/privacy.py
+new file mode 100644
+--- /dev/null
++++ b/part B/website/privacy.py
+@@ -0,0 +1,29 @@
++"""Keep request targets out of the local HTTP log and unexpected errors opaque."""
++from flask import jsonify, request
++from werkzeug.exceptions import HTTPException
++from werkzeug.serving import WSGIRequestHandler
++
++
++class PrivateRequestHandler(WSGIRequestHandler):
++    def log_request(self, code="-", size="-"):
++        self.log("info", "HTTP response %s", code)
++
++    def log_error(self, format, *args):
++        self.log("error", "HTTP protocol error")
++
++
++def install_private_errors(app):
++    @app.errorhandler(Exception)
++    def unexpected_error(error):
++        if isinstance(error, HTTPException):
++            return error
++        app.logger.error("Request failed at endpoint %s", request.endpoint or "unknown")
++        message = "The request could not be completed."
++        if request.path.startswith("/api/"):
++            return jsonify(error=message), 500
++        return message, 500
++
++    @app.after_request
++    def private_referrers(response):
++        response.headers["Referrer-Policy"] = "no-referrer"
++        return response
+diff --git a/part B/website/requirements.txt b/part B/website/requirements.txt
+--- a/part B/website/requirements.txt
++++ b/part B/website/requirements.txt
+@@ -2,3 +2,4 @@
+ openpyxl==3.1.2
+ fpdf2==2.8.9
+ argon2-cffi==25.1.0
++cryptography==50.0.2
+diff --git a/part B/website/run.py b/part B/website/run.py
+--- a/part B/website/run.py
++++ b/part B/website/run.py
+@@ -1,5 +1,6 @@
+ from app import app, init_db
++from privacy import PrivateRequestHandler
+ 
+ if __name__ == '__main__':
+     init_db()
+-    app.run(host='127.0.0.1', port=5000, debug=False)
++    app.run(host='127.0.0.1', port=5000, debug=False, request_handler=PrivateRequestHandler)
+diff --git a/part B/website/security_b.py b/part B/website/security_b.py
+--- a/part B/website/security_b.py
++++ b/part B/website/security_b.py
+@@ -100,7 +100,7 @@
+                          (digest(token), user[0], stored, now + current_app.config['AUTH_SESSION_SECONDS']))
+             session.clear()
+             session.permanent = True
+-            session.update(user_id=user[0], role=user[3], name=user[1], auth_token=token)
++            session.update(user_id=user[0], role=user[3], auth_token=token)
+             return user, False
+         locked = False
+         for key, limit in keys:
+diff --git a/part B/website/security_c.py b/part B/website/security_c.py
+--- a/part B/website/security_c.py
++++ b/part B/website/security_c.py
+@@ -21,7 +21,8 @@
+ 
+ def deny(status, reason):
+     # Log after an active academic transaction has rolled back.
+-    g.access_denial = (session.get('user_id'), f'{request.method} {request.path}: {reason}')
++    route = request.url_rule.rule if request.url_rule else 'unknown'
++    g.access_denial = (session.get('user_id'), f'{request.method} {route}')
+     abort(status, description=reason)
+ 
+ 
+@@ -45,7 +46,8 @@
+             session.clear()
+             return
+         g.user = {'id': row[0], 'name': row[1], 'role': row[2]}
+-        session['role'], session['name'] = row[2], row[1]
++        session['role'] = row[2]
++        session.pop('name', None)
+ 
+     # Run role checks before Part D's CSRF check; forbidden writes are still 403.
+     @app.before_request
+diff --git a/part B/website/setup_demo.py b/part B/website/setup_demo.py
+--- a/part B/website/setup_demo.py
++++ b/part B/website/setup_demo.py
+@@ -1,38 +1,71 @@
+-"""Explicit local-only provisioning. Refuses to seed an existing database."""
++"""Seed fictional local accounts and balances in a new database."""
+ import argparse
++from contextlib import closing
++from getpass import getpass
++import os
+ from pathlib import Path
+ import sqlite3
++import tempfile
+ 
+ from app import app, hash_password, init_db
++from tuition import StatementUnavailable, cipher, store_balance
++
++
++def seed_demo(path, password):
++    path = Path(path).resolve()
++    if path.exists():
++        raise FileExistsError
++    cipher()  # Check key access before creating the demo database.
++    accounts = [(1, "Demo Admin", "admin"), (2, "Faculty One", "faculty"),
++                (3, "Student One", "student"), (4, "Student Two", "student"),
++                (5, "Faculty Two", "faculty")]
++    original = app.config["DATABASE"]
++    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
++        temp_db = Path(staging) / "demo.db"
++        try:
++            app.config["DATABASE"] = str(temp_db)
++            init_db()
++            with closing(sqlite3.connect(temp_db)) as conn, conn:
++                for uid, name, role in accounts:
++                    conn.execute("INSERT INTO users (id, name, email, password, role) VALUES (?, ?, ?, ?, ?)",
++                                 (uid, name, f"{role}{uid}@example.test", hash_password(password), role))
++                conn.executemany("INSERT INTO faculty_assignments VALUES (?, ?, ?, ?, ?)",
++                                 [(2, 3, "Mathematics", "2024-2025", "1"), (5, 4, "Physics", "2024-2025", "1")])
++                conn.executemany("""INSERT INTO grades (student_id, module_name, grade, teacher_name,
++                    academic_year, semester) VALUES (?, ?, ?, ?, ?, ?)""",
++                    [(3, "Mathematics", 15, "Faculty One", "2024-2025", "1"),
++                     (3, "Private History", 11, "Other Teacher", "2024-2025", "1"),
++                     (4, "Physics", 17, "Faculty Two", "2024-2025", "1")])
++                store_balance(conn, 3, 127845)
++                store_balance(conn, 4, 64920)
++            # Both operations publish the complete database and fail if the name is taken.
++            if os.name == "nt":
++                os.rename(temp_db, path)
++            else:
++                os.link(temp_db, path)
++        finally:
++            app.config["DATABASE"] = original
+ 
+ 
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument('--database', default=str(Path(__file__).parent / 'school.db'))
++    parser.add_argument("--database", default=app.config["DATABASE"])
+     args = parser.parse_args()
+-    path = Path(args.database).resolve()
+-    if path.exists():
+-        parser.error('Database already exists; use a new path to avoid changing existing accounts.')
+-    app.config['DATABASE'] = str(path)
+-    init_db()
+-    with sqlite3.connect(path) as conn:
+-        for uid, name, role in [(1, 'Demo Admin', 'admin'), (2, 'Faculty One', 'faculty'),
+-                                (3, 'Student One', 'student'), (4, 'Student Two', 'student'),
+-                                (5, 'Faculty Two', 'faculty')]:
+-            conn.execute('INSERT INTO users (id, name, email, password, role) VALUES (?, ?, ?, ?, ?)',
+-                         (uid, name, f'{role}{uid}@example.test', hash_password('DemoPass123!'), role))
+-        conn.executemany('INSERT INTO faculty_assignments VALUES (?, ?, ?, ?, ?)',
+-                         [(2, 3, 'Mathematics', '2024-2025', '1'), (5, 4, 'Physics', '2024-2025', '1')])
+-        conn.executemany('''INSERT INTO grades (student_id, module_name, grade, teacher_name,
+-            academic_year, semester) VALUES (?, ?, ?, ?, ?, ?)''',
+-            [(3, 'Mathematics', 15, 'Faculty One', '2024-2025', '1'),
+-             (3, 'Private History', 11, 'Other Teacher', '2024-2025', '1'),
+-             (4, 'Physics', 17, 'Faculty Two', '2024-2025', '1')])
+-    print(f'Demo database: {path}')
+-    print('Password for demo accounts: DemoPass123!')
+-    print('admin1@example.test / faculty2@example.test / student3@example.test')
+-    print('student4@example.test / faculty5@example.test')
++    if Path(args.database).exists():
++        parser.exit(1, "Database already exists. Its accounts and records were preserved.\n")
++    password = getpass("Choose a local demo password (12 or more characters): ")
++    if not 12 <= len(password) <= 1024 or password != getpass("Confirm demo password: "):
++        parser.error("Choose matching passwords between 12 and 1024 characters.")
++    try:
++        seed_demo(args.database, password)
++    except StatementUnavailable:
++        parser.exit(1, "A valid external tuition key is required. Run finance_key.py or restore the original key.\n")
++    except FileExistsError:
++        parser.exit(1, "A database already exists at this location.\n")
++    print("Created five fictional accounts. Use the password you chose for this demo.")
++    print("admin1@example.test / faculty2@example.test / student3@example.test")
++    print("student4@example.test / faculty5@example.test")
+ 
+ 
+-if __name__ == '__main__':
++if __name__ == "__main__":
+     main()
+diff --git a/part B/website/templates/admin_dashboard.html b/part B/website/templates/admin_dashboard.html
+--- a/part B/website/templates/admin_dashboard.html
++++ b/part B/website/templates/admin_dashboard.html
+@@ -14,7 +14,9 @@
+ <!-- Filters -->
+ <div class="card mb-2">
+     <div class="card-header">Filters</div>
+-    <form method="GET" action="{{ url_for('admin_dashboard') }}">
++    <form method="POST" action="{{ url_for('admin_dashboard') }}">
++        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
++        <input type="hidden" name="operation" value="filter">
+         <div class="grid">
+             <div class="form-group">
+                 <label for="academic_year">Academic Year</label>
+@@ -155,7 +157,7 @@
+                     {% if student.modules %}
+                         {% for module in student.modules %}
+                             <tr>
+-                                <td>{{ student.name }}</td>
++                                <td>{{ student.name }} · <a href="{{ url_for('tuition.statement', student_id=student.id) }}">Tuition</a></td>
+                                 <td>{{ student.email }}</td>
+                                 <td>{{ module.name }}</td>
+                                 <td>{{ "%.2f"|format(module.grade) }}</td>
+@@ -175,7 +177,7 @@
+                         {% endfor %}
+                     {% else %}
+                         <tr>
+-                            <td>{{ student.name }}</td>
++                            <td>{{ student.name }} · <a href="{{ url_for('tuition.statement', student_id=student.id) }}">Tuition</a></td>
+                             <td>{{ student.email }}</td>
+                             <td colspan="2" style="text-align: center; color: #666;">No grades recorded</td>
+                             <td>-</td>
+diff --git a/part B/website/templates/base.html b/part B/website/templates/base.html
+--- a/part B/website/templates/base.html
++++ b/part B/website/templates/base.html
+@@ -246,6 +246,7 @@
+                     <a href="{{ url_for('faculty_dashboard') }}">Faculty Dashboard</a>
+                 {% else %}
+                     <a href="{{ url_for('student_dashboard') }}">My Dashboard</a>
++                    <a href="{{ url_for('tuition.statement', student_id=g.user.id) }}">My tuition</a>
+                 {% endif %}
+                 <form method="POST" action="{{ url_for('logout') }}" style="display:inline">
+                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+diff --git a/part B/website/templates/tuition.html b/part B/website/templates/tuition.html
+new file mode 100644
+--- /dev/null
++++ b/part B/website/templates/tuition.html
+@@ -0,0 +1,23 @@
++{% extends "base.html" %}
++{% block title %}Tuition statement - School Management System{% endblock %}
++{% block content %}
++<section class="card">
++    <h1>Tuition statement</h1>
++    {% if g.user.role == 'admin' %}<p>Student record #{{ student_id }}</p>{% endif %}
++    {% if balance is not none %}
++        <p>Outstanding balance</p>
++        <p><strong>USD {{ balance }}</strong></p>
++    {% else %}
++        <p>No statement on file.</p>
++    {% endif %}
++    {% if g.user.role == 'admin' %}
++        <form method="post" action="{{ url_for('tuition.update_statement', student_id=student_id) }}">
++            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
++            <label for="balance_usd">New outstanding balance (USD)</label>
++            <input type="number" name="balance_usd" id="balance_usd" min="0"
++                   max="99999999.99" step="0.01" inputmode="decimal" required>
++            <button class="btn" type="submit">Save balance</button>
++        </form>
++    {% endif %}
++</section>
++{% endblock %}
+diff --git a/part B/website/test_part2c.py b/part B/website/test_part2c.py
+new file mode 100644
+--- /dev/null
++++ b/part B/website/test_part2c.py
+@@ -0,0 +1,265 @@
++"""Project 2 Part C acceptance checks using only disposable keys and synthetic records."""
++from contextlib import closing, redirect_stdout
++from html.parser import HTMLParser
++import io
++import logging
++import os
++from pathlib import Path
++import secrets
++import shutil
++import sqlite3
++import tempfile
++import unittest
++from unittest.mock import patch
++
++from app import app, init_db
++from finance_key import create_key
++from privacy import PrivateRequestHandler
++from setup_demo import seed_demo
++
++
++class TokenParser(HTMLParser):
++    def handle_starttag(self, tag, attrs):
++        attrs = dict(attrs)
++        if tag == "input" and attrs.get("name") == "csrf_token":
++            self.token = attrs["value"]
++
++
++def token(html):
++    parser = TokenParser()
++    parser.feed(html)
++    return parser.token
++
++
++class SensitiveDataTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        temp = tempfile.TemporaryDirectory()
++        cls.addClassCleanup(temp.cleanup)
++        cls.root = Path(temp.name)
++        cls.master_key = cls.root / "keys" / "base.key"
++        cls.fixture = cls.root / "data" / "fixture.db"
++        cls.fixture.parent.mkdir()
++        cls.password = secrets.token_urlsafe(24)
++        with patch.dict(os.environ, SIS_FINANCE_KEY_FILE=str(cls.master_key)):
++            create_key()
++            with redirect_stdout(io.StringIO()):
++                seed_demo(cls.fixture, cls.password)
++
++    def setUp(self):
++        temp = tempfile.TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        root = Path(temp.name)
++        self.db = root / "data" / "school.db"
++        self.key = root / "keys" / "test.key"
++        for src, dest in [(self.fixture, self.db), (self.master_key, self.key)]:
++            dest.parent.mkdir()
++            shutil.copyfile(src, dest)
++        self.enterContext(patch.dict(os.environ, SIS_FINANCE_KEY_FILE=str(self.key)))
++        self.enterContext(patch.dict(app.config, DATABASE=str(self.db), TESTING=True))
++        self.client = app.test_client()
++
++    def sql(self, statement, params=()):
++        with closing(sqlite3.connect(self.db)) as conn, conn:
++            return conn.execute(statement, params).fetchall()
++
++    def login(self, account):
++        client = app.test_client()
++        page = client.get("/login").get_data(as_text=True)
++        r = client.post("/login", data={"email": account + "@example.test",
++                        "password": self.password, "csrf_token": token(page)})
++        self.assertEqual(r.status_code, 302)
++        return client
++
++    def post(self, client, page, data):
++        form = client.get(page)
++        self.assertEqual(form.status_code, 200)
++        return client.post(page, data={**data, "csrf_token": token(form.get_data(as_text=True))})
++
++    def test_storage_and_authorized_read(self):
++        kind, sealed = self.sql("SELECT typeof(balance_sealed), balance_sealed FROM student_finance WHERE student_id=3")[0]
++        self.assertEqual((kind, len(sealed)), ("blob", 36))
++        raw = self.db.read_bytes()
++        for clear in (b"1278.45", b"649.20", self.key.read_bytes()):
++            self.assertNotIn(clear, raw)
++        student = self.login("student3")
++        page = student.get("/tuition/3")
++        self.assertIn(b"USD 1278.45", page.data)
++        self.assertIn(b"/tuition/3", student.get("/student_dashboard").data)
++        api = student.get("/api/tuition/3")
++        self.assertEqual(api.json, {"balance_usd": "1278.45"})
++        self.assertEqual(api.headers["Cache-Control"], "no-store")
++        self.assertEqual(api.headers["Referrer-Policy"], "no-referrer")
++
++    def test_owner_and_staff_access_matrix(self):
++        for account, status in [(None, 401), ("student4", 403), ("faculty2", 403),
++                                ("student3", 200), ("admin1", 200)]:
++            client = self.login(account) if account else self.client
++            for page in ("/tuition/3", "/api/tuition/3"):
++                with self.subTest(account=account, page=page):
++                    result = client.get(page)
++                    self.assertEqual(result.status_code, status)
++                    if status != 200:
++                        self.assertNotIn(b"1278.45", result.data)
++            if account != "admin1":
++                self.assertEqual(client.post("/tuition/3", data={"balance_usd": "1.23"}).status_code,
++                                 403 if account else 401)
++
++    def test_academic_scope_and_separation(self):
++        student = self.login("student3")
++        self.assertEqual(student.get("/api/student_records/4").status_code, 403)
++        self.assertEqual(set(student.get("/api/student_risk/3").json), {"risk_level"})
++        self.assertEqual(student.get("/export_data").status_code, 403)
++        faculty = self.login("faculty2")
++        academic = faculty.get("/api/student_records/3").json
++        self.assertEqual(set(academic), {"records"})
++        self.assertEqual([r["module"] for r in academic["records"]], ["Mathematics"])
++        self.assertEqual(set(academic["records"][0]),
++                         {"module", "grade", "teacher", "academic_year", "semester", "absences"})
++        self.assertNotIn("balance", str(academic))
++        self.assertEqual(faculty.get("/api/student_records/4").status_code, 403)
++        self.assertEqual(faculty.get("/api/tuition/3").status_code, 403)
++
++    def test_admin_update_fresh_nonce_and_round_trip(self):
++        admin = self.login("admin1")
++        original = self.sql("SELECT balance_sealed FROM student_finance WHERE student_id=3")[0][0]
++        for value in ("1278.45", "0", "99999999.99", "20.5"):
++            resp = self.post(admin, "/tuition/3", {"balance_usd": value})
++            self.assertEqual((resp.status_code, resp.location), (303, "/tuition/3"))
++            new = self.sql("SELECT balance_sealed FROM student_finance WHERE student_id=3")[0][0]
++            self.assertNotEqual(new[:12], original[:12])
++            original = new
++        self.assertEqual(self.login("student3").get("/api/tuition/3").json, {"balance_usd": "20.50"})
++
++    def test_validation_csrf_and_errors_hide_values(self):
++        admin = self.login("admin1")
++        original = self.sql("SELECT balance_sealed FROM student_finance WHERE student_id=3")
++        marker = "SYNTHETIC-PRIVATE"
++        invalid = self.post(admin, "/tuition/3", {"balance_usd": marker})
++        self.assertEqual(invalid.status_code, 400)
++        self.assertNotIn(marker.encode(), invalid.data)
++        self.assertEqual(admin.post("/tuition/3", data={"balance_usd": "18.09"}).status_code, 400)
++        self.assertEqual(original, self.sql("SELECT balance_sealed FROM student_finance WHERE student_id=3"))
++        with patch("app.FPDF.add_page", side_effect=ValueError(marker)):
++            export = admin.get("/export_data?format=pdf")
++            self.assertEqual(export.status_code, 500)
++            self.assertNotIn(marker.encode(), export.data)
++        with patch("tuition.read_statement", side_effect=RuntimeError(marker)), self.assertLogs(app.logger, "ERROR") as logs:
++            error = admin.get("/api/tuition/3")
++        self.assertEqual(error.status_code, 500)
++        self.assertNotIn(marker, str(logs.output) + error.get_data(as_text=True))
++
++    def test_missing_and_wrong_key_fail_closed(self):
++        admin = self.login("admin1")
++        before = self.sql("SELECT balance_sealed FROM student_finance WHERE student_id=3")
++        form_token = token(admin.get("/tuition/3").get_data(as_text=True))
++        self.key.unlink()
++        for state in ("missing", "malformed", "different"):
++            if state == "malformed":
++                self.key.write_bytes(b"short")
++            if state == "different":
++                self.key.write_bytes(secrets.token_bytes(32))
++            read = admin.get("/api/tuition/3")
++            self.assertEqual((read.status_code, read.json), (503, {"error": "The tuition statement is temporarily unavailable."}))
++            write = admin.post("/tuition/3", data={"balance_usd": "12.34", "csrf_token": form_token})
++            self.assertEqual(write.status_code, 503)
++            self.assertEqual(self.sql("SELECT balance_sealed FROM student_finance WHERE student_id=3"), before)
++        shutil.copyfile(self.master_key, self.key)
++        self.assertEqual(admin.get("/api/tuition/3").json["balance_usd"], "1278.45")
++
++    def test_authenticated_record_integrity_and_owner_binding(self):
++        student = self.login("student3")
++        original, other = [row[0] for row in self.sql("SELECT balance_sealed FROM student_finance ORDER BY student_id")]
++        damaged = original[:-1] + bytes([original[-1] ^ 1])
++        for invalid in (damaged, other):
++            self.sql("UPDATE student_finance SET balance_sealed=? WHERE student_id=3", (invalid,))
++            resp = student.get("/api/tuition/3")
++            self.assertEqual(resp.status_code, 503)
++            self.assertEqual(set(resp.json), {"error"})
++
++    def test_existing_database_and_unposted_statement(self):
++        self.sql("DROP TABLE student_finance")
++        before = self.sql("SELECT * FROM grades ORDER BY id")
++        with redirect_stdout(io.StringIO()):
++            init_db()
++            init_db()
++        self.assertEqual(before, self.sql("SELECT * FROM grades ORDER BY id"))
++        student = self.login("student3")
++        self.assertIn(b"No statement on file", student.get("/tuition/3").data)
++        self.assertEqual(student.get("/api/tuition/3").status_code, 404)
++        admin = self.login("admin1")
++        self.assertEqual(self.post(admin, "/tuition/3", {"balance_usd": "0"}).status_code, 303)
++        self.assertEqual(student.get("/api/tuition/3").json, {"balance_usd": "0.00"})
++        self.assertEqual(admin.get("/tuition/999").status_code, 404)
++
++    def test_secrets_and_records_preserved_on_repeated_setup(self):
++        key = self.key.read_bytes()
++        with self.assertRaises(FileExistsError):
++            create_key()
++        self.assertEqual(self.key.read_bytes(), key)
++        with self.assertRaises(FileExistsError):
++            seed_demo(self.db, self.password)
++        self.assertEqual(self.sql("SELECT COUNT(*) FROM student_finance"), [(2,)])
++
++    def test_form_urls_redirects_errors_and_audit_logs(self):
++        seen_urls = []
++
++        def visit(path, data=None):
++            if data is None:
++                response = self.client.get(path, follow_redirects=True)
++            else:
++                response = self.client.post(path, data=data, follow_redirects=True)
++            seen_urls.extend(step.request.url for step in (*response.history, response))
++            return response.status_code, response.get_data(as_text=True)
++
++        module = "Synthetic Seminar 8R"
++        amount = "1846.73"
++        email = "admin1@example.test"
++        _, login_page = visit("/login")
++        _, invalid_login = visit("/login", {"email": email, "password": "incorrect",
++                                            "csrf_token": token(login_page)})
++        status, dashboard = visit("/login", {"email": email, "password": self.password,
++                                             "csrf_token": token(invalid_login)})
++        self.assertEqual(status, 200)
++        status, _ = visit("/admin_dashboard", {"student_id": "3", "module_name": module,
++                          "grade": "18.93", "absences": "0", "csrf_token": token(dashboard)})
++        self.assertEqual(status, 200)
++        status, filtered = visit("/admin_dashboard", {"operation": "filter", "module": module,
++                                  "csrf_token": token(dashboard)})
++        self.assertEqual(status, 200)
++        self.assertIn(module, filtered)
++        self.assertNotIn('method="GET"', filtered)
++        _, page = visit("/tuition/3")
++        status, page = visit("/tuition/3", {"balance_usd": amount, "csrf_token": token(page)})
++        self.assertEqual(status, 200)
++        self.assertIn("USD " + amount, page)
++        _, login_page = visit("/logout", {"csrf_token": token(page)})
++        status, _ = visit("/login", {"email": "student4@example.test", "password": self.password,
++                                     "csrf_token": token(login_page)})
++        self.assertEqual(status, 200)
++        status, denied = visit("/api/tuition/3")
++        self.assertEqual(status, 403)
++        rows = self.sql("SELECT user_id, action, success, details FROM audit_logs ORDER BY id")
++        self.assertIn(("1", "TUITION_UPDATED", 1, ""), rows)
++        self.assertIn(("1", "LOGIN", 0, "Invalid login credentials"), rows)
++        self.assertIn(("4", "UNAUTHORIZED_ACCESS", 0, "GET /api/tuition/<int:student_id>"), rows)
++        for sensitive in (amount, module, "18.93", email, "student4@example.test", self.password):
++            self.assertNotIn(sensitive, str(seen_urls) + str(rows) + denied)
++        self.assertTrue(all("?" not in url for url in seen_urls))
++
++    def test_development_access_log_redacts_request_target(self):
++        # Exercise the same log formatter as run.py, independently of a TCP listener.
++        handler = object.__new__(PrivateRequestHandler)
++        handler.client_address = ("127.0.0.1", 0)
++        handler.path = "/tuition/3?example=SYNTHETIC-MARKER"
++        handler.requestline = "GET " + handler.path + " HTTP/1.1"
++        with self.assertLogs("werkzeug", level=logging.INFO) as captured:
++            handler.log_request(403)
++            handler.log_error("Bad request %s", handler.requestline)
++        self.assertIn("403", str(captured.output))
++        self.assertNotIn("SYNTHETIC-MARKER", str(captured.output))
++        self.assertNotIn("/tuition/3", str(captured.output))
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+diff --git a/part B/website/tuition.py b/part B/website/tuition.py
+new file mode 100644
+--- /dev/null
++++ b/part B/website/tuition.py
+@@ -0,0 +1,130 @@
++"""Encrypt tuition balances on write and decrypt only after record authorization."""
++import os
++import re
++
++from cryptography.exceptions import InvalidTag
++from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++from flask import Blueprint, abort, g, jsonify, redirect, render_template, request, url_for
++
++from audit_logger import log_event
++from finance_key import key_path
++from security_c import connect_db, deny, roles_required
++
++bp = Blueprint("tuition", __name__)
++UNAVAILABLE = "The tuition statement is temporarily unavailable."
++
++
++class StatementUnavailable(Exception):
++    """The configured key or the authenticated record could not be used."""
++
++
++def init_tuition_table(conn):
++    conn.execute("""
++        CREATE TABLE IF NOT EXISTS student_finance (
++            student_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
++            balance_sealed BLOB NOT NULL
++                CHECK (typeof(balance_sealed) = 'blob' AND length(balance_sealed) = 36)
++        )
++    """)
++
++
++def cipher():
++    try:
++        key = key_path().read_bytes()
++        if len(key) != 32:
++            raise ValueError
++        return AESGCM(key)
++    except (OSError, ValueError):
++        raise StatementUnavailable from None
++
++
++def context(student_id):
++    # Changing either the record owner or the field context invalidates the GCM tag.
++    return f"sis:student_finance:balance_usd:v1:{student_id}".encode("ascii")
++
++
++def parse_cents(value):
++    if not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,2})?", value):
++        abort(400, description="Enter a nonnegative USD amount with up to two decimal places.")
++    dollars, _, fraction = value.partition(".")
++    return int(dollars) * 100 + int(fraction.ljust(2, "0"))
++
++
++def open_balance(aes, student_id, sealed):
++    try:
++        if not isinstance(sealed, bytes) or len(sealed) != 36:
++            raise ValueError
++        clear = aes.decrypt(sealed[:12], sealed[12:], context(student_id))
++        return int.from_bytes(clear, "big")
++    except (InvalidTag, ValueError):
++        raise StatementUnavailable from None
++
++
++def store_balance(conn, student_id, cents):
++    aes = cipher()
++    previous = conn.execute("SELECT balance_sealed FROM student_finance WHERE student_id = ?",
++                            (student_id,)).fetchone()
++    if previous:
++        # Do not overwrite an unreadable record after a key/configuration mistake.
++        open_balance(aes, student_id, previous[0])
++    nonce = os.urandom(12)
++    sealed = nonce + aes.encrypt(nonce, cents.to_bytes(8, "big"), context(student_id))
++    conn.execute("""
++        INSERT INTO student_finance (student_id, balance_sealed) VALUES (?, ?)
++        ON CONFLICT(student_id) DO UPDATE SET balance_sealed = excluded.balance_sealed
++    """, (student_id, sealed))
++
++
++def check_student(conn, student_id):
++    if student_id > 2**63 - 1 or not conn.execute(
++        "SELECT 1 FROM users WHERE id = ? AND role = 'student'", (student_id,)
++    ).fetchone():
++        abort(404)
++
++
++def read_statement(student_id):
++    if g.user["role"] == "student" and g.user["id"] != student_id:
++        deny(403, "This statement is restricted to its owner and administrators.")
++    with connect_db() as conn:
++        check_student(conn, student_id)
++        row = conn.execute("SELECT balance_sealed FROM student_finance WHERE student_id = ?",
++                           (student_id,)).fetchone()
++    if row is None:
++        return None
++    cents = open_balance(cipher(), student_id, row[0])
++    return f"{cents // 100}.{cents % 100:02d}"
++
++
++@bp.get("/tuition/<int:student_id>")
++@roles_required("student", "admin")
++def statement(student_id):
++    return render_template("tuition.html", balance=read_statement(student_id), student_id=student_id)
++
++
++@bp.get("/api/tuition/<int:student_id>")
++@roles_required("student", "admin")
++def api_statement(student_id):
++    balance = read_statement(student_id)
++    if balance is None:
++        return jsonify(error="No statement on file."), 404
++    return jsonify(balance_usd=balance)
++
++
++@bp.post("/tuition/<int:student_id>")
++@roles_required("admin")
++def update_statement(student_id):
++    cents = parse_cents(request.form.get("balance_usd", ""))
++    with connect_db() as conn:
++        conn.execute("BEGIN IMMEDIATE")
++        check_student(conn, student_id)
++        store_balance(conn, student_id, cents)
++    log_event(g.user["id"], "TUITION_UPDATED", True)
++    return redirect(url_for(".statement", student_id=student_id), code=303)
++
++
++@bp.errorhandler(StatementUnavailable)
++def unavailable(error):
++    log_event(g.user["id"], "TUITION_UNAVAILABLE", False)
++    if request.endpoint == "tuition.api_statement":
++        return jsonify(error=UNAVAILABLE), 503
++    return UNAVAILABLE, 503

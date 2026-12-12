@@ -1,0 +1,15 @@
+Windows | Python 3.15.2 | Flask 2.3.3 | SQLite 3.53.4 | cryptography 50.0.2
+
+test_failed_event (test_audit_logger.TestAuditLogger.test_failed_event) ... ok
+test_successful_event (test_audit_logger.TestAuditLogger.test_successful_event) ... ok
+test_table_creation (test_audit_logger.TestAuditLogger.test_table_creation) ... ok
+test_login_routes_by_database_role (test_permissions.PermissionTests.test_login_routes_by_database_role) ... ok
+test_student_reads_self_without_other_student_data (test_permissions.PermissionTests.test_student_reads_self_without_other_student_data) ... ok
+test_faculty_reads_only_assigned_modules (test_permissions.PermissionTests.test_faculty_reads_only_assigned_modules) ... ok
+test_faculty_writes_assigned_record_and_forces_teacher_identity (test_permissions.PermissionTests.test_faculty_writes_assigned_record_and_forces_teacher_identity) ... ok
+test_admin_normal_read_write_and_exports (test_permissions.PermissionTests.test_admin_normal_read_write_and_exports) ... ok
+test_denial_audit_contains_endpoint_and_actor (test_permissions.PermissionTests.test_denial_audit_contains_endpoint_and_actor) ... ok
+test_additive_migration_is_idempotent (test_permissions.PermissionTests.test_additive_migration_is_idempotent) ... ok
+test_logout_invalidates_access_and_get_logout_is_disabled (test_permissions.PermissionTests.test_logout_invalidates_access_and_get_logout_is_disabled) ... ok
+Ran 11 tests in 3.425s
+OK
