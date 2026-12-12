@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+
+{% block title %}Two-Step Verification - School Management System{% endblock %}
+
+{% block content %}
+<div style="display: flex; align-items: center; justify-content: center; min-height: 60vh;">
+    <div style="max-width: 420px; width: 100%;">
+        <div class="text-center">
+            <h1 style="font-size: 2rem; margin-bottom: 1rem; color: #667eea;">Two-Step Verification</h1>
+            <p style="margin-bottom: 1.5rem; color: #666;">
+                Your password was accepted. Enter the 6-digit code shown in your authenticator app
+                to finish signing in to the faculty area.
+            </p>
+        </div>
+        <form method="POST" action="{{ url_for('mfa_verify') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="form-group">
+                <label for="code">Authentication code</label>
+                <input type="text" id="code" name="code" inputmode="numeric" autocomplete="one-time-code"
+                       pattern="[0-9 ]{6,7}" maxlength="7" placeholder="123456" required autofocus>
+            </div>
+            <div class="text-center">
+                <button type="submit" class="btn" style="width: 100%;">Verify</button>
+            </div>
+        </form>
+        <form method="POST" action="{{ url_for('logout') }}" class="text-center mt-2">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-secondary">Cancel sign-in</button>
+        </form>
+        <p class="text-center mt-2" style="color: #666; font-size: 0.9rem;">
+            This step expires after 5 minutes. Codes change every 30 seconds and each code works only once.
+            Lost your device? Ask the administrator to reset your MFA enrollment.
+        </p>
+    </div>
+</div>
+{% endblock %}

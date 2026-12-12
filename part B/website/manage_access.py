@@ -4,6 +4,7 @@ from getpass import getpass
 from pathlib import Path
 
 from app import app, hash_password, init_db
+from mfa_enrollment import MFA_COMMANDS, add_mfa_commands, run_mfa_command
 from security_c import connect_db
 
 
@@ -25,6 +26,7 @@ def main(argv=None):
         sub.add_argument('--module', required=True)
         sub.add_argument('--year', required=True)
         sub.add_argument('--semester', choices=['1', '2'], required=True)
+    add_mfa_commands(commands)
     args = parser.parse_args(argv)
     path = Path(args.database).resolve()
     if args.command != 'create-user' and not path.is_file():
@@ -36,6 +38,9 @@ def main(argv=None):
         if not password or password != getpass('Confirm password: '):
             parser.error('Passwords must be nonempty and match.')
     init_db()
+    if args.command in MFA_COMMANDS:
+        run_mfa_command(app, parser, args)
+        return
     with app.app_context(), connect_db() as conn:
         if args.command == 'create-user':
             conn.execute('INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
