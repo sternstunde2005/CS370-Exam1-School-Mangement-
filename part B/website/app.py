@@ -19,7 +19,10 @@ import os
 from audit_logger import log_event
 
 app = Flask(__name__)
-app.secret_key = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
+configured_signing_key = os.environ.get('SECRET_KEY')
+if configured_signing_key is not None and len(configured_signing_key) < 32:
+    raise RuntimeError('SECRET_KEY must be at least 32 characters.')
+app.secret_key = configured_signing_key or secrets.token_urlsafe(32)
 app.config['DATABASE'] = str(Path(__file__).resolve().parent / 'school.db')
 install_auth(app)
 install_rbac(app, log_event)
