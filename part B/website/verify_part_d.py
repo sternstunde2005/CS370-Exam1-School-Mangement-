@@ -1,4 +1,5 @@
 """Defensive checks against a disposable database containing fictional users."""
+from contextlib import closing
 from importlib.metadata import version
 from pathlib import Path
 import os
@@ -10,7 +11,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import pyotp
+
 from app import app, hash_password, init_db
+from security_mfa import generate_secret, store_enrollment
 
 
 class PartDTests(unittest.TestCase):
@@ -25,12 +29,17 @@ class PartDTests(unittest.TestCase):
         init_db()
         cls.password = secrets.token_urlsafe(24)
         digest = hash_password(cls.password)
-        with sqlite3.connect(database) as connection:
+        cls.faculty_totp = pyotp.TOTP(generate_secret())
+        with closing(sqlite3.connect(database)) as connection, connection:
             connection.executemany(
                 'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
                 [(role.title(), f'{role}@example.test', digest, role)
                  for role in ('student', 'faculty', 'admin')],
             )
+            faculty_id, = connection.execute(
+                'SELECT id FROM users WHERE email = ?', ('faculty@example.test',)
+            ).fetchone()
+            store_enrollment(connection, faculty_id, cls.faculty_totp.secret, 0, 'test fixture')
 
     def test_launcher_uses_loopback_and_disables_debug(self):
         with patch('app.init_db'), patch.object(app, 'run') as run:
@@ -68,20 +77,25 @@ class PartDTests(unittest.TestCase):
     def test_flask_is_outside_the_advisory_affected_range(self):
         self.assertEqual(version('Flask'), '3.1.3')
 
+    def submit_form(self, client, path, **fields):
+        form = client.get(path)
+        self.assertEqual(form.status_code, 200)
+        match = re.search(r'name="csrf_token" value="([^"]+)"', form.get_data(as_text=True))
+        self.assertIsNotNone(match)
+        return client.post(path, data={'csrf_token': match.group(1), **fields})
+
     def check_dashboard(self, role):
         client = app.test_client()
-        login = client.get('/login')
-        self.assertEqual(login.status_code, 200)
-        match = re.search(r'name="csrf_token" value="([^"]+)"', login.get_data(as_text=True))
-        self.assertIsNotNone(match)
-        result = client.post('/login', data={
-            'email': f'{role}@example.test',
-            'password': self.password,
-            'csrf_token': match.group(1),
-        })
-        self.assertEqual(result.status_code, 302)
-        self.assertTrue(result.location.endswith(f'/{role}_dashboard'))
-        self.assertEqual(client.get(result.location).status_code, 200)
+        login = self.submit_form(
+            client, '/login', email=f'{role}@example.test', password=self.password
+        )
+        self.assertEqual(login.status_code, 302)
+        if role == 'faculty':
+            self.assertEqual(login.location, '/login/mfa')
+            login = self.submit_form(client, login.location, code=self.faculty_totp.now())
+            self.assertEqual(login.status_code, 302)
+        self.assertEqual(login.location, f'/{role}_dashboard')
+        self.assertEqual(client.get(login.location).status_code, 200)
 
     def test_student_dashboard(self):
         self.check_dashboard('student')
