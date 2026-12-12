@@ -50,6 +50,9 @@ def init_auth_tables(conn):
         password_hash TEXT NOT NULL, expires REAL NOT NULL,
         mfa_verified INTEGER NOT NULL DEFAULT 0)''')
     columns = {row[1] for row in conn.execute('PRAGMA table_info(auth_sessions)')}
+    if 'idle_until' not in columns:
+        # Older sessions have no reliable last activity time. Require a new login.
+        conn.execute('ALTER TABLE auth_sessions ADD COLUMN idle_until REAL NOT NULL DEFAULT 0')
     if 'mfa_verified' not in columns:
         # Sessions created before MFA existed stay unverified, so faculty must sign in again.
         conn.execute('ALTER TABLE auth_sessions ADD COLUMN mfa_verified INTEGER NOT NULL DEFAULT 0')
@@ -61,11 +64,13 @@ def digest(value):
 
 def start_session(conn, user, mfa_verified=False):
     """Issue a new server-side session. user = (id, name, password_hash, role)."""
+    now = time.time()
+    conn.execute('DELETE FROM auth_sessions WHERE expires <= ? OR idle_until <= ?', (now, now))
     token = secrets.token_urlsafe(32)
-    conn.execute('''INSERT INTO auth_sessions (token_hash, user_id, password_hash, expires, mfa_verified)
-        VALUES (?, ?, ?, ?, ?)''', (digest(token), user[0], user[2],
-                                    time.time() + current_app.config['AUTH_SESSION_SECONDS'],
-                                    int(bool(mfa_verified))))
+    conn.execute('''INSERT INTO auth_sessions (token_hash, user_id, password_hash, expires, mfa_verified, idle_until)
+        VALUES (?, ?, ?, ?, ?, ?)''', (digest(token), user[0], user[2],
+                                    now + current_app.config['AUTH_SESSION_SECONDS'],
+                                    int(bool(mfa_verified)), now + current_app.config['IDLE_SECONDS']))
     session.clear()
     session.permanent = True
     session.update(user_id=user[0], role=user[3], name=user[1], auth_token=token)
@@ -141,6 +146,10 @@ def install_auth(app):
                       AUTH_IP_LIMIT=30, AUTH_LOCK_SECONDS=900,
                       MAX_CONTENT_LENGTH=1024 * 1024)
 
+    app.config['IDLE_SECONDS'] = int(os.environ.get('SIS_IDLE_SECONDS', '600'))
+    if not 1 <= app.config['IDLE_SECONDS'] <= app.config['AUTH_SESSION_SECONDS']:
+        raise ValueError('SIS_IDLE_SECONDS must be between 1 and 1800.')
+
     # Must precede Part C's load_identity and role enforcement.
     @app.before_request
     def validate_session():
@@ -151,14 +160,20 @@ def install_auth(app):
             session.clear()
             return
         with database() as conn:
-            row = conn.execute('''SELECT s.user_id, u.role, s.mfa_verified FROM auth_sessions s
+            conn.execute('BEGIN IMMEDIATE')
+            now = time.time()
+            key = digest(token)
+            row = conn.execute("""SELECT s.user_id, u.role, s.mfa_verified FROM auth_sessions s
                 JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires > ?
-                AND s.password_hash = u.password''', (digest(token), time.time())).fetchone()
-        if row is None or row[0] != session.get('user_id'):
-            session.clear()
-        elif row[1] in app.config['MFA_REQUIRED_ROLES'] and not row[2]:
-            # Part 2-A: a faculty session that never passed MFA is not a session.
-            session.clear()
+                AND s.idle_until > ? AND s.password_hash = u.password""", (key, now, now)).fetchone()
+            if (not row or row[0] != session.get('user_id') or
+                    (row[1] in app.config['MFA_REQUIRED_ROLES'] and not row[2])):
+                conn.execute('DELETE FROM auth_sessions WHERE token_hash = ?', (key,))
+                session.clear()
+                return
+            if request.endpoint and request.endpoint != 'static':
+                conn.execute("""UPDATE auth_sessions SET idle_until = min(expires, ?)
+                                WHERE token_hash = ?""", (now + app.config['IDLE_SECONDS'], key))
 
     @app.after_request
     def prevent_cached_private_pages(response):
